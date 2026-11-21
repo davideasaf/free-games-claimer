@@ -31,8 +31,14 @@ const getGameUrls = async () => {
 
 const screenshot = (...a) => resolve(cfg.dir.screenshots, 'epic-games', ...a);
 
-const URL_CLAIM = 'https://store.epicgames.com/en-US/free-games';
+const STORE_ORIGIN = 'https://store.epicgames.com';
+const URL_CLAIM = STORE_ORIGIN + '/en-US/free-games';
 const URL_LOGIN = 'https://www.epicgames.com/id/login?lang=en-US&noHostRedirect=true&redirectUrl=' + URL_CLAIM;
+
+const isEpicLogin = url => url.origin === 'https://www.epicgames.com' && url.pathname === '/id/login';
+const isEpicMfa = url => url.origin === 'https://www.epicgames.com' && url.pathname === '/id/login/mfa';
+const isEpicContactReview = url => url.origin === 'https://www.epicgames.com' && url.pathname === '/id/login/review/security-settings';
+const isEpicSignInFlow = url => isEpicLogin(url) || isEpicMfa(url) || isEpicContactReview(url);
 
 console.log(datetime(), 'started checking epic-games');
 
@@ -78,6 +84,68 @@ if (cfg.debug_network) {
   page.on('response', response => filter(response) && console.log('<<', response.status(), response.url()));
 }
 
+const signIn = async returnUrl => {
+  if (cfg.nowait) throw new Error('Epic sign-in is required.');
+  if (cfg.novnc_port) console.info(`Open http://localhost:${cfg.novnc_port} to sign in inside the container.`);
+  if (!cfg.debug) context.setDefaultTimeout(cfg.login_timeout);
+  try {
+    const emailField = page.locator('input#email');
+    const state = await Promise.any([
+      page.waitForURL(returnUrl, { waitUntil: 'domcontentloaded' }).then(() => 'store'),
+      page.waitForURL(url => isEpicMfa(url) || isEpicContactReview(url), { waitUntil: 'domcontentloaded' }).then(() => 'account-check'),
+      emailField.waitFor({ state: 'visible' }).then(() => 'email'),
+    ]);
+    if (state === 'store') return;
+
+    if (state === 'email') {
+      const email = cfg.eg_email || process.stdin.isTTY && await prompt({ message: 'Enter email' });
+      const password = email && (cfg.eg_password || process.stdin.isTTY && await prompt({ type: 'password', message: 'Enter password' }));
+      if (!email || !password) {
+        console.log('Waiting for Epic sign-in in the browser.');
+        await page.waitForURL(returnUrl, { waitUntil: 'domcontentloaded' });
+        return;
+      }
+
+      if (!isEpicLogin(new URL(page.url()))) throw new Error('Epic sign-in moved away from the credential form.');
+      await emailField.fill(email);
+      await page.locator('button#continue').click();
+      const passwordSubmit = page.locator('button#sign-in');
+      await passwordSubmit.waitFor({ state: 'visible' });
+      if (!isEpicLogin(new URL(page.url()))) throw new Error('Epic sign-in moved away from the credential form.');
+      await page.locator('input#password').fill(password);
+      await passwordSubmit.click();
+      await page.waitForURL(url => returnUrl(url) || isEpicMfa(url) || isEpicContactReview(url), { waitUntil: 'domcontentloaded' });
+    }
+
+    if (isEpicMfa(new URL(page.url()))) {
+      const codeInput = page.locator('input[name="code-input-0"]');
+      await codeInput.waitFor({ state: 'visible' });
+      const emailCode = (/sent to your email|check your email|via email/i).test(await page.locator('body').innerText());
+      const otp = !emailCode && cfg.eg_otpkey && authenticator.generate(cfg.eg_otpkey)
+        || process.stdin.isTTY && await prompt({ type: 'text', message: 'Enter Epic security code', validate: n => n.toString().length == 6 || 'The code must be 6 digits!' });
+      if (otp) {
+        await codeInput.pressSequentially(otp.toString());
+        await Promise.any([
+          page.waitForURL(url => returnUrl(url) || isEpicContactReview(url), { waitUntil: 'domcontentloaded' }),
+          page.locator('button#continue').click(),
+        ]);
+      } else {
+        console.log('Waiting for an Epic security code in the browser.');
+      }
+    }
+
+    if (isEpicContactReview(new URL(page.url()))) {
+      console.log('Epic is asking you to review your contact information in the browser.');
+    }
+    await page.waitForURL(returnUrl, { waitUntil: 'domcontentloaded' });
+  } catch (cause) {
+    throw new Error('Epic sign-in did not finish. Open the claimer browser to complete any security prompt.', { cause });
+  } finally {
+    if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
+  }
+};
+
+
 const notify_games = [];
 let user;
 
@@ -97,57 +165,8 @@ try {
 
   while (await page.locator('egs-navigation').getAttribute('isloggedin') != 'true') {
     console.error('Not signed in anymore. Please login in the browser or here in the terminal.');
-    if (cfg.nowait) process.exit(1);
-    if (cfg.novnc_port) console.info(`Open http://localhost:${cfg.novnc_port} to login inside the docker container.`);
-    if (!cfg.debug) context.setDefaultTimeout(cfg.login_timeout); // give user some extra time to log in
-    console.info(`Login timeout is ${cfg.login_timeout / 1000} seconds!`);
     await page.goto(URL_LOGIN, { waitUntil: 'domcontentloaded' });
-    if (cfg.eg_email && cfg.eg_password) console.info('Using email and password from environment.');
-    else console.info('Press ESC to skip the prompts if you want to login in the browser (not possible in headless mode).');
-    const notifyBrowserLogin = async () => {
-      console.log('Waiting for you to login in the browser.');
-      await notify('epic-games: no longer signed in and not enough options set for automatic login.');
-      if (cfg.headless) {
-        console.log('Run `SHOW=1 node epic-games` to login in the opened browser.');
-        await context.close(); // finishes potential recording
-        process.exit(1);
-      }
-    };
-    const email = cfg.eg_email || await prompt({ message: 'Enter email' });
-    if (!email) await notifyBrowserLogin();
-    else {
-      // await page.click('text=Sign in with Epic Games');
-      page.waitForSelector('.h_captcha_challenge iframe').then(async () => {
-        console.error('Got a captcha during login (likely due to too many attempts)! You may solve it in the browser, get a new IP or try again in a few hours.');
-        await notify('epic-games: got captcha during login. Please check.');
-      }).catch(_ => { });
-      page.waitForSelector('p:has-text("Incorrect response.")').then(async () => {
-        console.error('Incorrect response for captcha!');
-      }).catch(_ => { });
-      await page.fill('#email', email);
-      await page.click('button#continue'); // login was split in two steps for some time, then email and password on the same form, now two steps again...
-      const password = email && (cfg.eg_password || await prompt({ type: 'password', message: 'Enter password' }));
-      if (!password) await notifyBrowserLogin();
-      else {
-        await page.fill('#password', password);
-        await page.click('button#sign-in');
-      }
-      const error = page.locator('#form-error-message');
-      error.waitFor().then(async () => {
-        console.error('Login error:', await error.innerText());
-        console.log('Please login in the browser!');
-      }).catch(_ => { });
-      // handle MFA, but don't await it
-      page.waitForURL('**/id/login/mfa**').then(async () => {
-        console.log('Enter the security code to continue - This appears to be a new device, browser or location. A security code has been sent to your email address at ...');
-        // TODO locator for text (email or app?)
-        const otp = cfg.eg_otpkey && authenticator.generate(cfg.eg_otpkey) || await prompt({ type: 'text', message: 'Enter two-factor sign in code', validate: n => n.toString().length == 6 || 'The code must be 6 digits!' }); // can't use type: 'number' since it strips away leading zeros and codes sometimes have them
-        await page.locator('input[name="code-input-0"]').pressSequentially(otp.toString());
-        await page.click('button[type="submit"]');
-      }).catch(_ => { });
-    }
-    await page.waitForURL(URL_CLAIM);
-    if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
+    await signIn(url => url.origin + url.pathname === URL_CLAIM);
   }
   user = await page.locator('egs-navigation').getAttribute('displayname'); // 'null' if !isloggedin
   console.log(`Signed in as ${user}`);
@@ -190,16 +209,14 @@ try {
       continue;
     }
     await page.goto(url); // , { waitUntil: 'domcontentloaded' });
-    // when loading, the button text is empty -> need to wait for some text {'get', 'in library', 'requires base game'} -> just wait for e or i to not be too specific; :text-matches("\w+") somehow didn't work - https://github.com/vogler/free-games-claimer/issues/375
-    // was using locator('...').first().waitFor(), but that at some point led to exception locator.waitFor: Error: Can't query n-th element
-    await page.waitForFunction(
-      () => {
-        const btn = document.querySelector('button[data-testid="purchase-cta-button"]');
-        return btn && /[ei]/i.test(btn.textContent) && btn.textContent != 'Loading';
-      }
-    );
-    const purchaseBtn = page.locator('button[data-testid="purchase-cta-button"]').first();
-    const btnText = (await purchaseBtn.innerText()).toLowerCase(); // barrier to block until page is loaded
+    const purchaseBtn = page.locator('button:is([data-testid="purchase-cta-button"], [class*="_sidebarBuyButton_"]):visible')
+      .filter({ hasText: /^(Get|In Library|Requires Base Game|Buy Now|Add to Cart|Unavailable)$/i });
+    try {
+      await purchaseBtn.waitFor({ state: 'visible' });
+    } catch (error) {
+      throw new Error(`Could not find the Epic purchase button for ${url}: ${error.message.split('\n')[0]}`, { cause: error });
+    }
+    const btnText = (await purchaseBtn.innerText()).trim().toLowerCase();
 
     // click Continue if 'This game contains mature content recommended only for ages 18+'
     if (await page.locator('button:has-text("Continue")').count() > 0) {
@@ -254,9 +271,26 @@ try {
       // TODO handle this via function call for base game above since this will never terminate if DRYRUN=1
       urls.push(baseUrl); // add base game to the list of games to claim
       urls.push(url); // add add-on itself again
-    } else { // GET
+    } else if (btnText == 'get') {
       console.log('  Not in library yet! Click', btnText);
-      await purchaseBtn.click({ delay: 11 }); // got stuck here without delay (or mouse move), see #75, 1ms was also enough
+      const modernProductPage = await purchaseBtn.getAttribute('data-testid') !== 'purchase-cta-button';
+      const checkout = page.locator('#webPurchaseContainer iframe, iframe[src^="https://store.epicgames.com/checkout"], iframe[src^="/checkout"]');
+      const productPath = new URL(page.url()).pathname;
+      await purchaseBtn.click({ delay: 11 }); // Epic sometimes ignores an immediate click (upstream #75).
+
+      if (modernProductPage) {
+        const state = await Promise.any([
+          checkout.waitFor({ state: 'visible' }).then(() => 'checkout'),
+          page.waitForURL(isEpicSignInFlow, { waitUntil: 'domcontentloaded' }).then(() => 'sign-in'),
+        ]);
+        if (state === 'sign-in') {
+          console.log('  Epic requires sign-in on the new storefront.');
+          await signIn(url => url.origin === STORE_ORIGIN && url.pathname === productPath);
+          if (!await checkout.isVisible()) {
+            await purchaseBtn.click({ delay: 11 });
+          }
+        }
+      }
 
       // click Continue if 'Device not supported. This product is not compatible with your current device.' - avoided by Windows userAgent?
       page.click('button:has-text("Continue")').catch(_ => { }); // needed since change from Chromium to Firefox?
@@ -274,8 +308,8 @@ try {
       }).catch(_ => { });
 
       // it then creates an iframe for the purchase
-      await page.waitForSelector('#webPurchaseContainer iframe'); // TODO needed?
-      const iframe = page.frameLocator('#webPurchaseContainer iframe');
+      await checkout.waitFor({ state: 'visible' });
+      const iframe = checkout.contentFrame();
       // skip game if unavailable in region, https://github.com/vogler/free-games-claimer/issues/46 TODO check games for account's region
       if (await iframe.locator(':has-text("unavailable in your region")').count() > 0) {
         console.error('  This product is unavailable in your region!');
@@ -306,7 +340,12 @@ try {
       }
 
       // Playwright clicked before button was ready to handle event, https://github.com/vogler/free-games-claimer/issues/84#issuecomment-1474346591
-      await iframe.locator('button:has-text("Add to library"):not(:has(.payment-loading--loading))').click({ delay: 11 });
+      const addToLibrary = iframe.getByRole('button', { name: 'Add to library', exact: true });
+      if (modernProductPage) {
+        const zeroPrice = iframe.getByText(/^(?:Free|\p{Sc}\s*0(?:[.,]0+)?|0(?:[.,]0+)?\s*\p{Sc})$/iu).first();
+        await zeroPrice.waitFor({ state: 'visible' });
+      }
+      await addToLibrary.click({ delay: 11 });
 
       // I Agree button is only shown for EU accounts! https://github.com/vogler/free-games-claimer/pull/7#issuecomment-1038964872
       const btnAgree = iframe.locator('button:has-text("I Accept")');
@@ -330,11 +369,13 @@ try {
           console.error('  Failed to challenge captcha, please try again later.');
           await notify('epic-games: failed to challenge captcha. Please check.');
         }).catch(_ => { });
-        await Promise.any([
-          page.locator("text=It's all yours").waitFor({ state: 'attached' }), // TODO Bundle: got stuck here, but normal game now as well
-          page.locator("text=Download the Epic Games Launcher to play").waitFor({ state: 'attached' }),
-          page.locator("text=Is Epic Games Launcher installed?").waitFor({ state: 'attached' })
+        const confirmationLabels = [/^It's all yours$/, /^Download the Epic Games Launcher to play$/, /^Is Epic Games Launcher installed[?]$/];
+        const confirmed = confirmationLabels.flatMap(label => [
+          page.getByText(label).first().waitFor({ state: 'visible' }),
+          iframe.getByText(label).first().waitFor({ state: 'visible' }),
         ]);
+        confirmed.push(purchaseBtn.filter({ hasText: /^In Library$/i }).waitFor({ state: 'visible' }));
+        await Promise.any(confirmed);
         game.status = 'claimed';
         game.time = datetime(); // claimed time overwrites failed/dryrun time
         console.log('  Claimed successfully!');
@@ -342,7 +383,8 @@ try {
       } catch (e) {
         console.log(e);
         // console.error('  Failed to claim! Try again if NopeCHA timed out. Click the extension to see if you ran out of credits (refill after 24h). To avoid captchas try to get a new IP or set a cookie from https://www.hcaptcha.com/accessibility');
-        console.error('  Failed to claim! To avoid captchas try to get a new IP address.');
+        console.error('  Epic did not confirm the claim.');
+        process.exitCode ||= 1;
         const p = screenshot('failed', `${game_id}_${filenamify(datetime())}.png`);
         await page.screenshot({ path: p, fullPage: true });
         game.status = 'failed';
@@ -351,6 +393,9 @@ try {
 
       const p = screenshot(`${game_id}.png`);
       if (!existsSync(p)) await page.screenshot({ path: p, fullPage: false }); // fullPage is quite long...
+    } else {
+      console.error(`  Expected a free claim for ${url}, but Epic showed "${btnText}".`);
+      process.exitCode = 1;
     }
     if (cfg.time) console.timeEnd('claim game');
   }
