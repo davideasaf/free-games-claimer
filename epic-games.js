@@ -34,6 +34,8 @@ const screenshot = (...a) => resolve(cfg.dir.screenshots, 'epic-games', ...a);
 const STORE_ORIGIN = 'https://store.epicgames.com';
 const URL_CLAIM = STORE_ORIGIN + '/en-US/free-games';
 const URL_LOGIN = 'https://www.epicgames.com/id/login?lang=en-US&noHostRedirect=true&redirectUrl=' + URL_CLAIM;
+const BUY_BUTTON_SELECTOR = 'button[data-testid="purchase-cta-button"], button[class*="_sidebarBuyButton"]';
+const CHECKOUT_IFRAME_SELECTOR = '#webPurchaseContainer iframe, iframe[title="Checkout"], iframe[src^="https://store.epicgames.com/checkout"], iframe[src^="/checkout"]';
 
 const isEpicLogin = url => url.origin === 'https://www.epicgames.com' && url.pathname === '/id/login';
 const isEpicMfa = url => url.origin === 'https://www.epicgames.com' && url.pathname === '/id/login/mfa';
@@ -237,7 +239,7 @@ try {
     let title;
     let bundle_includes;
     if (await page.locator('span:text-is("About Bundle")').count()) {
-      title = (await page.locator('span:has-text("Buy"):left-of([data-testid="purchase-cta-button"])').first().innerText()).replace('Buy ', '');
+      title = (await page.locator(`span:has-text("Buy"):left-of(${BUY_BUTTON_SELECTOR})`).first().innerText()).replace('Buy ', '');
       // h1 first didn't exist for bundles but now it does... However h1 would e.g. be 'Fallout® Classic Collection' instead of 'Fallout Classic Collection'
       try {
         bundle_includes = await Promise.all((await page.locator('.product-card-top-row h5').all()).map(b => b.innerText()));
@@ -274,7 +276,7 @@ try {
     } else if (btnText == 'get') {
       console.log('  Not in library yet! Click', btnText);
       const modernProductPage = await purchaseBtn.getAttribute('data-testid') !== 'purchase-cta-button';
-      const checkout = page.locator('#webPurchaseContainer iframe, iframe[src^="https://store.epicgames.com/checkout"], iframe[src^="/checkout"]');
+      const checkout = page.locator(CHECKOUT_IFRAME_SELECTOR);
       const productPath = new URL(page.url()).pathname;
       await purchaseBtn.click({ delay: 11 }); // Epic sometimes ignores an immediate click (upstream #75).
 
@@ -282,7 +284,18 @@ try {
         const state = await Promise.any([
           checkout.waitFor({ state: 'visible' }).then(() => 'checkout'),
           page.waitForURL(isEpicSignInFlow, { waitUntil: 'domcontentloaded' }).then(() => 'sign-in'),
+          // Some free games (seen with the mobile offer Horn, 2026-12) are added to the library directly by "Get", without a checkout iframe.
+          purchaseBtn.filter({ hasText: /^In Library$/i }).waitFor({ state: 'visible' }).then(() => 'claimed'),
         ]);
+        if (state === 'claimed') {
+          game.status = notify_game.status = 'claimed';
+          game.time = datetime(); // claimed time overwrites failed/dryrun time
+          console.log('  Claimed successfully! (added to library without checkout)');
+          const p = screenshot(`${game_id}.png`);
+          if (!existsSync(p)) await page.screenshot({ path: p, fullPage: false });
+          if (cfg.time) console.timeEnd('claim game');
+          continue;
+        }
         if (state === 'sign-in') {
           console.log('  Epic requires sign-in on the new storefront.');
           await signIn(url => url.origin === STORE_ORIGIN && url.pathname === productPath);
@@ -369,11 +382,13 @@ try {
           console.error('  Failed to challenge captcha, please try again later.');
           await notify('epic-games: failed to challenge captcha. Please check.');
         }).catch(_ => { });
-        const confirmationLabels = [/^It's all yours$/, /^Download the Epic Games Launcher to play$/, /^Is Epic Games Launcher installed[?]$/];
+        const confirmationLabels = [/^It's all yours$/, /^Download the Epic Games Launcher to play$/, /^Is Epic Games Launcher installed[?]$/, /^Thank you/];
         const confirmed = confirmationLabels.flatMap(label => [
           page.getByText(label).first().waitFor({ state: 'visible' }),
           iframe.getByText(label).first().waitFor({ state: 'visible' }),
         ]);
+        confirmed.push(page.locator('#launcher-onboard-install-prompt-title').waitFor({ state: 'attached' }));
+        confirmed.push(page.getByRole('button', { name: 'Yes, it\'s installed' }).waitFor({ state: 'attached' }));
         confirmed.push(purchaseBtn.filter({ hasText: /^In Library$/i }).waitFor({ state: 'visible' }));
         await Promise.any(confirmed);
         game.status = 'claimed';
@@ -403,6 +418,10 @@ try {
   process.exitCode ||= 1;
   console.error('--- Exception:');
   console.error(error); // .toString()?
+  if (process.exitCode != 130) { // keep evidence of where the page was when the run failed
+    const p = screenshot('failed', `exception_${filenamify(datetime())}.png`);
+    await page.screenshot({ path: p, fullPage: true }).then(() => console.error('Screenshot:', p)).catch(_ => { });
+  }
   if (error.message && process.exitCode != 130) notify(`epic-games failed: ${error.message.split('\n')[0]}`);
 } finally {
   if (cfg.time) console.timeEnd('claim all games');
