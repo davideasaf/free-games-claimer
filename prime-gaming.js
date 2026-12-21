@@ -4,6 +4,7 @@ import { authenticator } from 'otplib';
 import chalk from 'chalk';
 import { resolve, jsonDb, datetime, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
+import { openPasswordStep } from './src/prime-login.js';
 import { PRIME_LOGIN_SELECTORS } from './src/storefront-selectors.js';
 
 const screenshot = (...a) => resolve(cfg.dir.screenshots, 'prime-gaming', ...a);
@@ -11,6 +12,7 @@ const screenshot = (...a) => resolve(cfg.dir.screenshots, 'prime-gaming', ...a);
 // const URL_LOGIN = 'https://www.amazon.de/ap/signin'; // wrong. needs some session args to be valid?
 const BASE_URL = 'https://luna.amazon.com';
 const URL_CLAIM = `${BASE_URL}/claims/home`;
+const SIGNED_IN_URL = `${URL_CLAIM}?signedIn=true`;
 
 console.log(datetime(), 'started checking prime-gaming');
 
@@ -56,15 +58,12 @@ try {
     const email = cfg.pg_email || await prompt({ message: 'Enter email' });
     const password = email && (cfg.pg_password || await prompt({ type: 'password', message: 'Enter password' }));
     if (email && password) {
-      const emailInput = page.locator(PRIME_LOGIN_SELECTORS.email);
-      // Amazon skips the email step when its account chooser remembers the account.
-      if (await emailInput.isVisible()) {
-        await emailInput.fill(email);
-        await page.locator(PRIME_LOGIN_SELECTORS.emailSubmit).click();
+      const step = await openPasswordStep(page, email, SIGNED_IN_URL);
+      if (step === 'password') {
+        await page.locator(PRIME_LOGIN_SELECTORS.password).fill(password);
+        // await page.check('[name=rememberMe]'); // no longer exists
+        await page.locator(PRIME_LOGIN_SELECTORS.passwordSubmit).click();
       }
-      await page.locator(PRIME_LOGIN_SELECTORS.password).fill(password);
-      // await page.check('[name=rememberMe]'); // no longer exists
-      await page.locator(PRIME_LOGIN_SELECTORS.passwordSubmit).click();
       const loginError = page.locator('.a-alert-content');
       loginError.waitFor({ state: 'visible' }).then(async () => {
         const error = await loginError.innerText();
@@ -91,7 +90,7 @@ try {
         process.exit(1);
       }
     }
-    await page.waitForURL(`${BASE_URL}/claims/home?signedIn=true`);
+    await page.waitForURL(SIGNED_IN_URL);
     if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
   }
   user = await page.locator('[data-a-target="user-dropdown-first-name-text"]').first().innerText();
