@@ -4,7 +4,7 @@ import { authenticator } from 'otplib';
 import chalk from 'chalk';
 import { resolve, jsonDb, datetime, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
-import { openPasswordStep } from './src/prime-login.js';
+import { blockPasskeyWindow, openPasswordStep } from './src/prime-login.js';
 import { PRIME_LOGIN_SELECTORS } from './src/storefront-selectors.js';
 
 const screenshot = (...a) => resolve(cfg.dir.screenshots, 'prime-gaming', ...a);
@@ -50,6 +50,7 @@ try {
   while (await page.locator('button:has-text("Sign in")').count() > 0) {
     console.error('Not signed in anymore.');
     if (cfg.nowait) process.exit(1);
+    if (cfg.pg_email && cfg.pg_password) await blockPasskeyWindow(page); // else a person may want to use a passkey
     await page.click('button:has-text("Sign in")');
     if (!cfg.debug) context.setDefaultTimeout(cfg.login_timeout); // give user some extra time to log in
     console.info(`Login timeout is ${cfg.login_timeout / 1000} seconds!`);

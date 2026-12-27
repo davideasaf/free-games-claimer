@@ -15,6 +15,16 @@ const afterAccount = (page, signedInUrl) => ({
 });
 
 /**
+ * Keeps Chrome's own passkey window closed. Amazon asks for a passkey by itself, and the "No passkeys available" window
+ * then swallows every click on the page. It is not part of the page, so locators neither see it nor fail.
+ * Call this before opening the sign-in page. It lasts as long as the page.
+ */
+export const blockPasskeyWindow = async page => {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable', { enableUI: false }); // answers from an empty virtual authenticator list instead
+};
+
+/**
  * Gets from whatever Amazon shows first (email, remembered accounts or password) to the step after choosing the account.
  * @returns {Promise<'password' | 'mfa' | 'signed-in'>} what Amazon wants next
  */
