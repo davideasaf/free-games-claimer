@@ -3,6 +3,9 @@ export const PRIME_LOGIN_SELECTORS = Object.freeze({
   emailSubmit: '#continue',
   password: '#ap_password',
   passwordSubmit: '#signInSubmit',
+  // Remembered accounts; texts, since the browser locale is always en-US.
+  chooserTitle: /^\s*Switch accounts\s*$/,
+  addAccount: /^\s*Add account\s*$/,
 });
 
 export const GOG_LOGIN_SELECTORS = Object.freeze({
