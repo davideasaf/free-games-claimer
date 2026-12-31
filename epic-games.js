@@ -7,7 +7,7 @@ import { existsSync, writeFileSync } from 'fs';
 import { resolve, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
 import { getMobileGames } from './src/epic-games-mobile.js';
-import { CHALLENGE_HEADING, challengeMessage, offerEndDate } from './src/epic-challenge.js';
+import { challengeMessage, offerEndDate, waitForChallenge } from './src/epic-challenge.js';
 
 // End date by URL for desktop games; mobile games come from getMobileGames, so theirs may be unknown.
 const endDatesByUrl = new Map();
@@ -292,17 +292,15 @@ try {
       await purchaseBtn.click({ delay: 11 }); // Epic sometimes ignores an immediate click (upstream #75).
 
       if (modernProductPage) {
+        const raceOver = new AbortController();
         const state = await Promise.any([
           checkout.waitFor({ state: 'visible' }).then(() => 'checkout'),
           page.waitForURL(isEpicSignInFlow, { waitUntil: 'domcontentloaded' }).then(() => 'sign-in'),
           // Some free games (seen with the mobile offer Horn, 2026-12) are added to the library directly by "Get", without a checkout iframe.
           purchaseBtn.filter({ hasText: /^In Library$/i }).waitFor({ state: 'visible' }).then(() => 'claimed'),
           // Security check ("One more step"): detect only, never solve, click, bypass or avoid it.
-          Promise.any([
-            page.getByText(CHALLENGE_HEADING).first().waitFor({ state: 'visible' }).then(() => 'challenge'),
-            ...page.frames().map(frame => frame.getByText(CHALLENGE_HEADING).first().waitFor({ state: 'visible' }).then(() => 'challenge')),
-          ]),
-        ]);
+          waitForChallenge(page, { timeout: cfg.timeout, signal: raceOver.signal }),
+        ]).finally(() => raceOver.abort());
         if (state === 'claimed') {
           game.status = notify_game.status = 'claimed';
           game.time = datetime(); // claimed time overwrites failed/dryrun time
@@ -316,8 +314,8 @@ try {
           game.status = notify_game.status = 'failed:challenge';
           const message = challengeMessage({ title, url, endDate: endDatesByUrl.get(url) });
           console.error(message);
-          await notify(message);
           process.exitCode ||= 1;
+          await notify(message).catch(_ => { }); // notify logs its own error; still try the other games
           if (cfg.time) console.timeEnd('claim game');
           continue;
         }

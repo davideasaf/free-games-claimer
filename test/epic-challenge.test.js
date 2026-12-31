@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { CHALLENGE_HEADING, challengeMessage, offerEndDate } from '../src/epic-challenge.js';
+import { CHALLENGE_HEADING, challengeMessage, offerEndDate, waitForChallenge } from '../src/epic-challenge.js';
 
 const offer = (startDate, endDate, discountPercentage) => ({
   promotions: {
@@ -47,7 +47,7 @@ test('challengeMessage includes the title, link and end date in UTC', () => {
   });
   assert.match(message, /Example Game/);
   assert.match(message, /https:\/\/store\.epicgames\.com\/en-US\/p\/example/);
-  assert.match(message, /2026-01-01T23:00:00\.000Z/);
+  assert.match(message, /ends 2026-01-01 23:00 UTC$/);
 });
 
 test('challengeMessage says the end date is unknown without an end date', () => {
@@ -63,4 +63,29 @@ test('CHALLENGE_HEADING matches the whole heading, case-insensitively and trimme
   assert.doesNotMatch('One more step please', CHALLENGE_HEADING);
   assert.doesNotMatch('One more step.', CHALLENGE_HEADING);
   assert.doesNotMatch('Please, one more step', CHALLENGE_HEADING);
+});
+
+const frame = visible => ({ getByText: () => ({ first: () => ({ isVisible: async () => visible }) }) });
+
+test('waitForChallenge sees a frame that is added after it starts', async () => {
+  const frames = [frame(false)];
+  setTimeout(() => frames.push(frame(true)), 30);
+  assert.equal(await waitForChallenge({ frames: () => frames }, { timeout: 2000, persist: 20, interval: 5 }), 'challenge');
+});
+
+test('waitForChallenge survives a detached frame', async () => {
+  const detached = { getByText: () => ({ first: () => ({ isVisible: () => Promise.reject(new Error('detached')) }) }) };
+  assert.equal(await waitForChallenge({ frames: () => [detached, frame(true)] }, { timeout: 200, persist: 20, interval: 5 }), 'challenge');
+});
+
+test('waitForChallenge rejects on timeout and when aborted', async () => {
+  const page = { frames: () => [frame(false)] };
+  await assert.rejects(waitForChallenge(page, { timeout: 20, persist: 0, interval: 5 }));
+  await assert.rejects(waitForChallenge(page, { timeout: 60000, interval: 5, signal: AbortSignal.abort() }));
+});
+
+test('waitForChallenge ignores a check that clears by itself', async () => {
+  let visible = true;
+  setTimeout(() => visible = false, 30);
+  await assert.rejects(waitForChallenge({ frames: () => [frame(visible)] }, { timeout: 300, persist: 150, interval: 5 }));
 });
