@@ -7,6 +7,10 @@ import { existsSync, writeFileSync } from 'fs';
 import { resolve, jsonDb, datetime, dateFromStr, filenamify, prompt, confirm, notify, html_game_list, handleSIGINT } from './src/util.js';
 import { cfg } from './src/config.js';
 import { getMobileGames } from './src/epic-games-mobile.js';
+import { CHALLENGE_HEADING, challengeMessage, offerEndDate } from './src/epic-challenge.js';
+
+// End date by URL for desktop games; mobile games come from getMobileGames, so theirs may be unknown.
+const endDatesByUrl = new Map();
 
 const getGameUrls = async () => {
   // const params = new URLSearchParams({ locale: 'en-US', country: 'US', allowCountries: 'US' });
@@ -18,6 +22,13 @@ const getGameUrls = async () => {
     ?? offerMappings?.find(m => m.pageType === 'productHome')?.pageSlug ?? offerMappings?.[0]?.pageSlug
     ?? productSlug?.replace(/\/home$/, '')
     ?? urlSlug;
+  for (const element of body.data?.Catalog?.searchStore?.elements ?? []) {
+    const endDate = offerEndDate(element, now);
+    if (endDate) {
+      const s = slug(element);
+      if (s) endDatesByUrl.set(`https://store.epicgames.com/en-US/p/${s}`, endDate);
+    }
+  }
   return (body.data?.Catalog?.searchStore?.elements ?? [])
     .filter(e => e.promotions?.promotionalOffers?.some(({ promotionalOffers }) =>
       promotionalOffers?.some(({ startDate, endDate, discountSetting }) =>
@@ -286,6 +297,11 @@ try {
           page.waitForURL(isEpicSignInFlow, { waitUntil: 'domcontentloaded' }).then(() => 'sign-in'),
           // Some free games (seen with the mobile offer Horn, 2026-12) are added to the library directly by "Get", without a checkout iframe.
           purchaseBtn.filter({ hasText: /^In Library$/i }).waitFor({ state: 'visible' }).then(() => 'claimed'),
+          // Security check ("One more step"): detect only, never solve, click, bypass or avoid it.
+          Promise.any([
+            page.getByText(CHALLENGE_HEADING).first().waitFor({ state: 'visible' }).then(() => 'challenge'),
+            ...page.frames().map(frame => frame.getByText(CHALLENGE_HEADING).first().waitFor({ state: 'visible' }).then(() => 'challenge')),
+          ]),
         ]);
         if (state === 'claimed') {
           game.status = notify_game.status = 'claimed';
@@ -293,6 +309,15 @@ try {
           console.log('  Claimed successfully! (added to library without checkout)');
           const p = screenshot(`${game_id}.png`);
           if (!existsSync(p)) await page.screenshot({ path: p, fullPage: false });
+          if (cfg.time) console.timeEnd('claim game');
+          continue;
+        }
+        if (state === 'challenge') {
+          game.status = notify_game.status = 'failed:challenge';
+          const message = challengeMessage({ title, url, endDate: endDatesByUrl.get(url) });
+          console.error(message);
+          await notify(message);
+          process.exitCode ||= 1;
           if (cfg.time) console.timeEnd('claim game');
           continue;
         }
@@ -426,7 +451,7 @@ try {
 } finally {
   if (cfg.time) console.timeEnd('claim all games');
   await db.write(); // write out json db
-  if (notify_games.filter(g => g.status == 'claimed' || g.status == 'failed').length) { // don't notify if all have status 'existed', 'manual', 'requires base game', 'unavailable-in-region', 'skipped'
+  if (notify_games.filter(g => g.status == 'claimed' || g.status == 'failed').length) { // don't notify if all have status 'existed', 'manual', 'requires base game', 'unavailable-in-region', 'skipped', or 'failed:challenge' (already notified individually above)
     notify(`epic-games (${user}):<br>${html_game_list(notify_games)}`);
   }
 }
